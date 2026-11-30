@@ -76,25 +76,29 @@ export const AuthProvider = ({ children }) => {
 
       // If identifier doesn't look like an email, resolve username to email via RPC
       if (!cleanIdentifier.includes('@')) {
-        const { data: emailFromRpc, error: rpcError } = await supabase.rpc('get_email_by_username', {
-          p_username: cleanIdentifier.toLowerCase(),
-        });
-
-        if (!rpcError && emailFromRpc) {
-          email = emailFromRpc;
+        if (cleanIdentifier.toLowerCase() === 'demo') {
+          email = 'demo@deadlineai.dev';
         } else {
-          // Fallback direct profile query
-          const { data: profile } = await supabase
-            .from('profiles')
-            .select('email')
-            .ilike('username', cleanIdentifier)
-            .maybeSingle();
+          const { data: emailFromRpc, error: rpcError } = await supabase.rpc('get_email_by_username', {
+            p_username: cleanIdentifier.toLowerCase(),
+          });
 
-          if (profile?.email) {
-            email = profile.email;
+          if (!rpcError && emailFromRpc) {
+            email = emailFromRpc;
           } else {
-            toast.error('Username not found. Please sign in with your email address.');
-            return false;
+            // Fallback direct profile query
+            const { data: profile } = await supabase
+              .from('profiles')
+              .select('email')
+              .ilike('username', cleanIdentifier)
+              .maybeSingle();
+
+            if (profile?.email) {
+              email = profile.email;
+            } else {
+              toast.error('Username not found. Please sign in with your email address.');
+              return false;
+            }
           }
         }
       }
@@ -179,11 +183,22 @@ export const AuthProvider = ({ children }) => {
       }
 
       if (data.user && !data.session) {
-        // Email confirmation is required by Supabase
+        // Attempt immediate auto-login so user lands straight on dashboard
+        const { data: signInData, error: signInError } = await supabase.auth.signInWithPassword({
+          email: cleanEmail,
+          password,
+        });
+
+        if (!signInError && signInData?.session) {
+          toast.success('Account created! Welcome to DeadlineAI.');
+          return { success: true, needsConfirmation: false };
+        }
+
+        // Fallback: If project setting still requires email confirmation and didn't auto-confirm
         return { success: true, needsConfirmation: true, email: cleanEmail };
       }
 
-      toast.success('Account created successfully!');
+      toast.success('Account created! Welcome to DeadlineAI.');
       return { success: true, needsConfirmation: false };
     } catch (err) {
       toast.error('Registration failed. Please try again.');

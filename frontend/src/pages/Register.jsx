@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { GraduationCap, ArrowRight, Loader2, Mail, CheckCircle2 } from 'lucide-react';
+import { supabase } from '../lib/supabase';
+import { GraduationCap, ArrowRight, Loader2, Mail, CheckCircle2, RotateCcw } from 'lucide-react';
 import toast from 'react-hot-toast';
 
 export default function Register() {
@@ -14,8 +15,36 @@ export default function Register() {
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [loading, setLoading] = useState(false);
+  const [resending, setResending] = useState(false);
   const [confirmationSent, setConfirmationSent] = useState(false);
   const [registeredEmail, setRegisteredEmail] = useState('');
+
+  const handleResend = async () => {
+    if (!registeredEmail || resending) return;
+    setResending(true);
+    try {
+      const { error } = await supabase.auth.resend({
+        type: 'signup',
+        email: registeredEmail,
+        options: {
+          emailRedirectTo: `${window.location.origin}/auth/callback`,
+        },
+      });
+      if (error) {
+        if (error.message?.toLowerCase().includes('rate limit')) {
+          toast.error('Email rate limit reached (Supabase limits to 3 emails/hr). Check your spam folder or confirm directly in Supabase Dashboard.', { duration: 6000 });
+        } else {
+          toast.error(error.message || 'Failed to resend confirmation email.');
+        }
+      } else {
+        toast.success('Verification email resent! Please check your spam or promotions folder.');
+      }
+    } catch {
+      toast.error('Failed to resend email.');
+    } finally {
+      setResending(false);
+    }
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -72,7 +101,26 @@ export default function Register() {
             </ul>
           </div>
 
-          <div className="pt-2">
+          <div className="pt-2 space-y-2">
+            <button
+              type="button"
+              onClick={handleResend}
+              disabled={resending}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white py-2.5 text-xs font-semibold text-slate-700 shadow-sm hover:bg-slate-50 disabled:opacity-50 dark:border-slate-800 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 transition-colors"
+            >
+              {resending ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>Resending...</span>
+                </>
+              ) : (
+                <>
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>Resend Verification Email</span>
+                </>
+              )}
+            </button>
+
             <Link
               to="/login"
               className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 py-3 text-xs font-bold text-white shadow-sm hover:bg-indigo-500 transition-colors"
@@ -190,18 +238,11 @@ export default function Register() {
           </button>
         </form>
 
-        <div className="text-center text-xs text-slate-500 space-y-1">
-          <div>
-            Already registered?{' '}
-            <Link to="/login" className="font-semibold text-indigo-600 hover:underline dark:text-indigo-400">
-              Sign in
-            </Link>
-          </div>
-          <div>
-            <Link to="/login" className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400">
-              Or use instant Demo Account &rarr;
-            </Link>
-          </div>
+        <div className="text-center text-xs text-slate-500">
+          Already registered?{' '}
+          <Link to="/login" className="font-semibold text-indigo-600 hover:underline dark:text-indigo-400">
+            Sign in
+          </Link>
         </div>
       </div>
     </div>
