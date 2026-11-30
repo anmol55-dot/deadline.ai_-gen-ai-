@@ -1,5 +1,5 @@
 import React from 'react';
-import { Routes, Route, Navigate } from 'react-router-dom';
+import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from './context/AuthContext';
 import AppLayout from './layouts/AppLayout';
 
@@ -13,6 +13,7 @@ import Analytics from './pages/Analytics';
 import SettingsPage from './pages/SettingsPage';
 import Login from './pages/Login';
 import Register from './pages/Register';
+import AuthCallback from './pages/AuthCallback';
 
 function ProtectedRoute({ children }) {
   const { user, loading } = useAuth();
@@ -34,11 +35,26 @@ function ProtectedRoute({ children }) {
 
 export default function App() {
   const { user } = useAuth();
+  const location = useLocation();
+
+  // If user arrives with a verification code, error, or access_token on any route other than /auth/callback,
+  // forward them to /auth/callback so GoTrue/PKCE can process it.
+  if (
+    location.pathname !== '/auth/callback' &&
+    (location.search.includes('code=') ||
+      location.search.includes('error=') ||
+      location.search.includes('error_description=') ||
+      location.hash.includes('access_token=') ||
+      location.hash.includes('error='))
+  ) {
+    return <Navigate to={`/auth/callback${location.search}${location.hash}`} replace />;
+  }
 
   return (
     <Routes>
       <Route path="/login" element={user ? <Navigate to="/dashboard" replace /> : <Login />} />
       <Route path="/register" element={user ? <Navigate to="/dashboard" replace /> : <Register />} />
+      <Route path="/auth/callback" element={<AuthCallback />} />
 
       <Route
         path="/"

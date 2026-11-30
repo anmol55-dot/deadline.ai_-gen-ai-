@@ -14,7 +14,7 @@ import {
   AlertTriangle,
   Clock
 } from 'lucide-react';
-import api from '../services/api';
+import { getNotifications, markAsRead, markAllAsRead } from '../services/notificationService';
 import toast from 'react-hot-toast';
 
 export default function Navbar({ onOpenAITaskModal }) {
@@ -31,11 +31,9 @@ export default function Navbar({ onOpenAITaskModal }) {
 
   const fetchNotifications = async () => {
     try {
-      const res = await api.get('/notifications');
-      if (res.data.success) {
-        setNotifications(res.data.data.notifications || []);
-        setUnreadCount(res.data.data.unread_count || 0);
-      }
+      const data = await getNotifications();
+      setNotifications(data || []);
+      setUnreadCount((data || []).filter(n => !n.is_read).length);
     } catch (err) {
       console.error('Error fetching notifications:', err);
     }
@@ -63,7 +61,7 @@ export default function Navbar({ onOpenAITaskModal }) {
 
   const handleMarkAllRead = async () => {
     try {
-      await api.post('/notifications/read-all');
+      await markAllAsRead();
       setNotifications(prev => prev.map(n => ({ ...n, is_read: true })));
       setUnreadCount(0);
       toast.success('All notifications marked as read');
@@ -75,7 +73,7 @@ export default function Navbar({ onOpenAITaskModal }) {
   const handleMarkSingleRead = async (id, e) => {
     e.stopPropagation();
     try {
-      await api.patch(`/notifications/${id}/read`);
+      await markAsRead(id);
       setNotifications(prev => prev.map(n => n.id === id ? { ...n, is_read: true } : n));
       setUnreadCount(prev => Math.max(0, prev - 1));
     } catch (err) {

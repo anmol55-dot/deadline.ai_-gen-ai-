@@ -19,6 +19,7 @@ export const supabase = createClient(supabaseUrl, supabasePublishableKey, {
     persistSession: true,
     detectSessionInUrl: true,
     storageKey: 'deadlineai_auth',
+    flowType: 'pkce',
   },
 });
 

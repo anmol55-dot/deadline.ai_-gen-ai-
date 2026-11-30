@@ -75,7 +75,7 @@ export default function AIAssistant() {
         created_at: new Date().toISOString(),
       }]);
     } catch (err) {
-      toast.error('Failed to communicate with Aura assistant');
+      toast.error(err.message || 'Failed to communicate with Aura assistant');
     } finally {
       setSending(false);
     }

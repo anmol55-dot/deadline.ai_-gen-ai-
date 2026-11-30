@@ -29,9 +29,10 @@ export default function Login() {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (!identifier || !password) return;
+    const cleanId = identifier.trim();
+    if (!cleanId || !password) return;
     setLoading(true);
-    const success = await login(identifier, password);
+    const success = await login(cleanId, password);
     setLoading(false);
     if (success) {
       navigate('/dashboard');

@@ -66,32 +66,61 @@ export const AuthProvider = ({ children }) => {
 
   const login = async (identifier, password) => {
     try {
-      // identifier can be email or username — Supabase Auth requires email
-      let email = identifier;
-
-      // If identifier doesn't look like an email, look up email from profiles
-      if (!identifier.includes('@')) {
-        const { data: profile } = await supabase
-          .from('profiles')
-          .select('email')
-          .eq('username', identifier)
-          .single();
-
-        if (!profile?.email) {
-          toast.error('Username not found. Please use your email address.');
-          return false;
-        }
-        email = profile.email;
-      }
-
-      const { data, error } = await supabase.auth.signInWithPassword({ email, password });
-
-      if (error) {
-        toast.error(error.message || 'Login failed. Please check your credentials.');
+      const cleanIdentifier = identifier ? identifier.trim() : '';
+      if (!cleanIdentifier || !password) {
+        toast.error('Please enter both your email/username and password.');
         return false;
       }
 
-      toast.success(`Welcome back!`);
+      let email = cleanIdentifier;
+
+      // If identifier doesn't look like an email, resolve username to email via RPC
+      if (!cleanIdentifier.includes('@')) {
+        const { data: emailFromRpc, error: rpcError } = await supabase.rpc('get_email_by_username', {
+          p_username: cleanIdentifier.toLowerCase(),
+        });
+
+        if (!rpcError && emailFromRpc) {
+          email = emailFromRpc;
+        } else {
+          // Fallback direct profile query
+          const { data: profile } = await supabase
+            .from('profiles')
+            .select('email')
+            .ilike('username', cleanIdentifier)
+            .maybeSingle();
+
+          if (profile?.email) {
+            email = profile.email;
+          } else {
+            toast.error('Username not found. Please sign in with your email address.');
+            return false;
+          }
+        }
+      }
+
+      const cleanEmail = email.trim().toLowerCase();
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email: cleanEmail,
+        password,
+      });
+
+      if (error) {
+        const msg = error.message?.toLowerCase() || '';
+        if (msg.includes('email not confirmed')) {
+          toast.error(
+            'Your email has not been verified yet. Please check your inbox or spam folder for the verification link.',
+            { duration: 6000 }
+          );
+        } else if (msg.includes('invalid login credentials')) {
+          toast.error('Invalid email or password. Please verify your credentials.');
+        } else {
+          toast.error(error.message || 'Login failed. Please check your credentials.');
+        }
+        return false;
+      }
+
+      toast.success('Welcome back!');
       return true;
     } catch (err) {
       toast.error('Login failed. Please try again.');
@@ -101,30 +130,64 @@ export const AuthProvider = ({ children }) => {
 
   const register = async (username, email, password, full_name) => {
     try {
+      const cleanUsername = username ? username.trim().toLowerCase() : '';
+      const cleanEmail = email ? email.trim().toLowerCase() : '';
+      const cleanFullName = full_name?.trim() || cleanUsername;
+
+      if (!cleanUsername || !cleanEmail || !password) {
+        toast.error('Please fill in all required fields.');
+        return { success: false };
+      }
+
+      // Check if username is already taken via SECURITY DEFINER RPC
+      try {
+        const { data: isAvailable, error: rpcError } = await supabase.rpc('check_username_available', {
+          p_username: cleanUsername,
+        });
+        if (!rpcError && isAvailable === false) {
+          toast.error(`The username "${cleanUsername}" is already taken. Please choose another.`);
+          return { success: false, reason: 'username_taken' };
+        }
+      } catch {
+        // Non-blocking: database constraint will still protect uniqueness
+      }
+
+      const redirectUrl = `${window.location.origin}/auth/callback`;
+
       const { data, error } = await supabase.auth.signUp({
-        email,
+        email: cleanEmail,
         password,
         options: {
-          data: { username, full_name: full_name || username },
+          data: {
+            username: cleanUsername,
+            full_name: cleanFullName,
+          },
+          emailRedirectTo: redirectUrl,
         },
       });
 
       if (error) {
-        toast.error(error.message || 'Registration failed.');
-        return false;
+        const msg = error.message?.toLowerCase() || '';
+        if (msg.includes('already registered') || msg.includes('user already exists')) {
+          toast.error('An account with this email address already exists. Please sign in instead.');
+        } else if (msg.includes('rate limit')) {
+          toast.error('Too many sign-up attempts. Please wait a few minutes before trying again.');
+        } else {
+          toast.error(error.message || 'Registration failed.');
+        }
+        return { success: false, error: error.message };
       }
 
       if (data.user && !data.session) {
-        // Email confirmation required
-        toast.success('Account created! Please check your email to confirm your account.');
-        return 'confirm';
+        // Email confirmation is required by Supabase
+        return { success: true, needsConfirmation: true, email: cleanEmail };
       }
 
       toast.success('Account created successfully!');
-      return true;
+      return { success: true, needsConfirmation: false };
     } catch (err) {
       toast.error('Registration failed. Please try again.');
-      return false;
+      return { success: false, error: err.message };
     }
   };
 
