@@ -21,7 +21,7 @@ export default function AIBreakdownModal({ isOpen, onClose, assignment, onBreakd
         setSubtasks(list);
         setSelectedIndices(new Set(list.map((_, i) => i)));
       } catch (err) {
-        toast.error('Failed to generate assignment breakdown');
+        toast.error(err?.message || 'Failed to generate assignment breakdown');
       } finally {
         setLoading(false);
       }

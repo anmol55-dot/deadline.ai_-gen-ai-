@@ -1,24 +1,59 @@
 // src/services/aiService.js
-// AI features — powered by Supabase Edge Function (gemini-chat) with Gemini 3.8 Flash
+// AI features — powered by the deployed Supabase Edge Function `gemini-chat`
 
 import supabase from '../lib/supabase.js';
 
+const MAX_PROMPT_LENGTH = 9500;
+
 /**
- * Invoke the deployed gemini-chat Edge Function with a custom prompt.
+ * Retrieve a valid user access token, refreshing the session if needed.
+ */
+async function getValidSession() {
+  const { data: { session }, error } = await supabase.auth.getSession();
+  if (!error && session?.access_token && session?.user) {
+    return session;
+  }
+
+  const { data: refreshed, error: refreshError } = await supabase.auth.refreshSession();
+  if (!refreshError && refreshed?.session?.access_token && refreshed?.session?.user) {
+    return refreshed.session;
+  }
+
+  throw new Error('Your session has expired. Please sign in again.');
+}
+
+/**
+ * Invoke the deployed `gemini-chat` Edge Function with a prompt.
  * Automatically forwards the active user session JWT to satisfy withSupabase({ auth: "user" }).
  */
 export async function callGemini(prompt) {
-  const { data: { session }, error: sessionError } = await supabase.auth.getSession();
-  if (sessionError || !session?.access_token || !session?.user) {
-    throw new Error('Your session has expired. Please sign in again.');
+  const trimmedPrompt = (prompt || '').trim().slice(0, MAX_PROMPT_LENGTH);
+  if (!trimmedPrompt) {
+    throw new Error('Prompt cannot be empty.');
   }
 
-  const { data, error } = await supabase.functions.invoke('gemini-chat', {
-    body: { prompt: prompt.trim() },
-    headers: {
-      Authorization: `Bearer ${session.access_token}`,
-    },
-  });
+  const session = await getValidSession();
+
+  const invokeWithToken = async (accessToken) => {
+    return supabase.functions.invoke('gemini-chat', {
+      body: { prompt: trimmedPrompt },
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    });
+  };
+
+  let { data, error } = await invokeWithToken(session.access_token);
+
+  // If token expired just before invocation, refresh once and retry
+  if (error?.context?.status === 401) {
+    const { data: refreshed } = await supabase.auth.refreshSession();
+    if (refreshed?.session?.access_token) {
+      const retry = await invokeWithToken(refreshed.session.access_token);
+      data = retry.data;
+      error = retry.error;
+    }
+  }
 
   if (error) {
     let errorMsg = error.message || 'Failed to communicate with Aura assistant';
@@ -35,50 +70,61 @@ export async function callGemini(prompt) {
 }
 
 /**
- * Helper to invoke arbitrary Supabase Edge Functions with an active authenticated session.
+ * Normalize deadline strings from Gemini into HTML datetime-local compatible format (`YYYY-MM-DDTHH:MM`) or null.
  */
-async function callEdgeFunction(functionName, body) {
-  const { data: { session }, error: sessionError } = await supabase.auth.getSession();
-  if (sessionError || !session?.access_token || !session?.user) {
-    throw new Error('Your session has expired. Please sign in again.');
+function normalizeExtractedDeadline(rawDeadline) {
+  if (!rawDeadline || typeof rawDeadline !== 'string') return null;
+  const trimmed = rawDeadline.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'null') return null;
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return `${trimmed}T23:59`;
   }
 
-  const { data, error } = await supabase.functions.invoke(functionName, {
-    body,
-    headers: {
-      Authorization: `Bearer ${session.access_token}`,
-    },
-  });
-
-  if (error) {
-    let errorMsg = error.message || 'Edge Function error';
-    if (error.context && typeof error.context.json === 'function') {
-      try {
-        const errJson = await error.context.json();
-        if (errJson?.error) errorMsg = errJson.error;
-      } catch (_) {}
-    }
-    throw new Error(errorMsg);
+  const spaceFixed = trimmed.replace(' ', 'T');
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(spaceFixed)) {
+    return spaceFixed.slice(0, 16);
   }
 
-  if (data && typeof data === 'object' && 'data' in data && 'success' in data) {
-    return data.data;
+  const parsed = new Date(trimmed);
+  if (!Number.isNaN(parsed.getTime())) {
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())}T${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`;
   }
-  return data;
+
+  return null;
 }
 
 /**
- * Send a message to the AI assistant using the deployed gemini-chat Edge Function.
+ * Extract and parse a JSON object from Gemini's text reply.
+ */
+function parseGeminiJson(reply, fallbackErrorMsg) {
+  const cleaned = (reply || '')
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+
+  const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+  if (!jsonMatch) {
+    throw new Error(fallbackErrorMsg);
+  }
+
+  try {
+    return { parsed: JSON.parse(jsonMatch[0]), rawJson: jsonMatch[0] };
+  } catch {
+    throw new Error('AI returned an invalid JSON response. Please try again.');
+  }
+}
+
+/**
+ * Send a message to the AI assistant using the deployed `gemini-chat` Edge Function.
  *
  * @param {string} message - Current student message/prompt
  * @param {Array<{role: string, content: string}>} history - Previous conversation messages
  * @returns {Promise<{reply: string}>}
  */
 export async function sendChatMessage(message, history = []) {
-  const { data: { session }, error: sessionError } = await supabase.auth.getSession();
-  if (sessionError || !session?.access_token || !session?.user) {
-    throw new Error('Your session has expired. Please sign in again to use the AI Assistant.');
-  }
+  const session = await getValidSession();
 
   const trimmedMessage = message?.trim();
   if (!trimmedMessage) throw new Error('Message cannot be empty.');
@@ -129,23 +175,13 @@ Aura:`;
 }
 
 /**
- * Extract structured task details from natural language.
- * Uses deployed gemini-chat Edge Function with JSON parsing and fallback.
+ * Extract structured task details from natural language via `gemini-chat`.
  * Returns: { title, description, subject, deadline, estimated_duration, priority }
  */
 export async function extractTaskFromText(text, timezone = 'Asia/Kolkata') {
   const trimmed = text?.trim();
   if (!trimmed) throw new Error('Please enter a natural language task description.');
 
-  // 1. Try dedicated edge function first if deployed
-  try {
-    const res = await callEdgeFunction('ai-task-extraction', { text: trimmed, timezone });
-    if (res && res.title) return res;
-  } catch (edgeErr) {
-    console.warn('ai-task-extraction edge function unavailable, using gemini-chat fallback:', edgeErr?.message);
-  }
-
-  // 2. Resilient fallback using deployed gemini-chat
   const now = new Date();
   const refDate = now.toISOString().split('T')[0];
   const weekday = now.toLocaleDateString('en-US', { weekday: 'long' });
@@ -157,6 +193,7 @@ Extract structured task details from the following natural language description.
 Resolve relative dates (e.g. "tomorrow", "next Monday", "in 3 days", "30 November") using the reference date above.
 
 If no deadline is mentioned, set "deadline" to null — do NOT invent one.
+If a date is mentioned without a specific time, use "23:59" as the time (e.g. "${refDate}T23:59").
 If no duration is specified, estimate based on task complexity (in minutes as an integer).
 Priority must be one of: Critical, High, Medium, Low.
 
@@ -165,59 +202,37 @@ Return ONLY a raw valid JSON object without markdown code blocks, backticks, or 
   "title": "Short task title (max 100 chars)",
   "description": "Detailed description",
   "subject": "Academic subject or domain",
-  "deadline": "YYYY-MM-DD",
+  "deadline": "YYYY-MM-DDTHH:MM or null",
   "estimated_duration": 60,
   "priority": "High"
 }
 
-User input: "${trimmed}"`;
+User input: ${JSON.stringify(trimmed)}`;
 
   const reply = await callGemini(prompt);
-  const cleaned = reply.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
-  const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
-  if (!jsonMatch) {
-    throw new Error('AI could not parse structured task details. Please try rephrasing.');
-  }
-
-  let extracted;
-  try {
-    extracted = JSON.parse(jsonMatch[0]);
-  } catch {
-    throw new Error('AI returned an invalid JSON response. Please try again.');
-  }
+  const { parsed: extracted } = parseGeminiJson(
+    reply,
+    'AI could not parse structured task details. Please try rephrasing.'
+  );
 
   return {
-    title: extracted.title || trimmed.slice(0, 80),
-    description: extracted.description || '',
-    subject: extracted.subject || 'General',
-    deadline: extracted.deadline || null,
-    estimated_duration: Number(extracted.estimated_duration) || 60,
+    title: (extracted.title || trimmed).toString().slice(0, 120),
+    description: (extracted.description || '').toString(),
+    subject: (extracted.subject || 'General').toString(),
+    deadline: normalizeExtractedDeadline(extracted.deadline),
+    estimated_duration: Math.max(5, Number(extracted.estimated_duration) || 60),
     priority: ['Critical', 'High', 'Medium', 'Low'].includes(extracted.priority) ? extracted.priority : 'Medium',
   };
 }
 
 /**
- * Generate an AI study plan based on user preferences.
- * Uses deployed gemini-chat Edge Function and saves plan directly to Supabase.
+ * Generate an AI study plan based on user preferences via `gemini-chat`
+ * and persist the plan + daily sessions to Supabase.
  * Returns the saved study plan with sessions.
  */
 export async function generateStudyPlan({ available_hours, preferred_time, target_days, exam_dates }) {
-  // 1. Try dedicated edge function first if deployed
-  try {
-    const res = await callEdgeFunction('ai-study-planner', {
-      available_hours,
-      preferred_time,
-      target_days,
-      exam_dates,
-    });
-    if (res && res.id) return res;
-  } catch (edgeErr) {
-    console.warn('ai-study-planner edge function unavailable, using gemini-chat fallback:', edgeErr?.message);
-  }
-
-  // 2. Resilient fallback using deployed gemini-chat + authenticated Supabase client
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) throw new Error('Not authenticated. Please sign in again.');
+  const session = await getValidSession();
+  const user = session.user;
 
   const availableHours = Math.max(0.5, Math.min(16, Number(available_hours ?? 3)));
   const prefTime = preferred_time ?? 'Evening';
@@ -230,12 +245,14 @@ export async function generateStudyPlan({ available_hours, preferred_time, targe
       .from('tasks')
       .select('title,subject,deadline,priority,estimated_duration,status')
       .eq('user_id', user.id)
-      .neq('status', 'Completed'),
+      .neq('status', 'Completed')
+      .limit(15),
     supabase
       .from('assignments')
       .select('title,subject,submission_deadline,priority,difficulty,status,completion_percentage')
       .eq('user_id', user.id)
-      .neq('status', 'Completed'),
+      .neq('status', 'Completed')
+      .limit(15),
   ]);
 
   const tasks = tasksRes.data ?? [];
@@ -271,7 +288,7 @@ ${taskList || 'None'}
 Student's pending assignments:
 ${assignmentList || 'None'}
 
-Generate a structured weekly study schedule. Return ONLY raw valid JSON without markdown code blocks, backticks, or extra text:
+Generate a structured study schedule. Return ONLY raw valid JSON without markdown code blocks, backticks, or extra text:
 {
   "plan_title": "AI Study Schedule",
   "summary": "Brief strategy overview",
@@ -295,21 +312,13 @@ Rules:
 - Include date_str for each session starting from ${refDate}.`;
 
   const reply = await callGemini(prompt);
-  const cleaned = reply.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
-  const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
-  if (!jsonMatch) {
-    throw new Error('AI returned invalid format for study plan.');
-  }
-
-  let planData;
-  try {
-    planData = JSON.parse(jsonMatch[0]);
-  } catch {
-    throw new Error('AI returned invalid JSON. Please try again.');
-  }
+  const { parsed: planData, rawJson } = parseGeminiJson(
+    reply,
+    'AI returned an unexpected format for study plan. Please try again.'
+  );
 
   if (!Array.isArray(planData.daily_sessions) || !planData.daily_sessions.length) {
-    throw new Error('AI did not return valid study sessions.');
+    throw new Error('AI did not return valid study sessions. Please try again.');
   }
 
   // Insert into study_plans table
@@ -317,30 +326,30 @@ Rules:
     .from('study_plans')
     .insert({
       user_id: user.id,
-      title: planData.plan_title ?? 'AI Study Schedule',
+      title: (planData.plan_title || 'AI Study Schedule').toString(),
       target_date_range: targetDays,
       study_hours_per_day: availableHours,
       preferred_time: prefTime,
-      raw_ai_response: cleaned,
+      raw_ai_response: rawJson,
       is_active: true,
     })
     .select()
     .single();
 
   if (planError || !plan) {
-    throw new Error('Failed to save study plan to database.');
+    throw new Error(planError?.message || 'Failed to save study plan to database.');
   }
 
   // Insert into study_sessions table
   const sessions = planData.daily_sessions.map((s) => ({
     study_plan_id: plan.id,
     user_id: user.id,
-    day_of_week: s.day_of_week,
+    day_of_week: (s.day_of_week || 'Monday').toString(),
     date_str: s.date_str ?? null,
-    start_time: s.start_time,
-    end_time: s.end_time,
-    subject: s.subject,
-    topic_or_activity: s.topic_or_activity ?? '',
+    start_time: (s.start_time || '06:00 PM').toString(),
+    end_time: (s.end_time || '07:00 PM').toString(),
+    subject: (s.subject || 'General Study').toString(),
+    topic_or_activity: (s.topic_or_activity || '').toString(),
     is_completed: false,
   }));
 
@@ -355,23 +364,16 @@ Rules:
     .eq('id', plan.id)
     .single();
 
-  return fullPlan;
+  return fullPlan || { ...plan, sessions };
 }
 
 /**
- * Break an assignment into actionable subtasks.
+ * Break an assignment into actionable subtasks via `gemini-chat`.
  * Returns: { assignment_id, title, subtasks: string[] }
  */
 export async function breakdownAssignment(assignmentId) {
-  // 1. Try dedicated edge function first if deployed
-  try {
-    const res = await callEdgeFunction('ai-assignment-breakdown', { assignment_id: assignmentId });
-    if (res && res.subtasks) return res;
-  } catch (edgeErr) {
-    console.warn('ai-assignment-breakdown edge function unavailable, using gemini-chat fallback:', edgeErr?.message);
-  }
+  await getValidSession();
 
-  // 2. Resilient fallback using deployed gemini-chat
   const { data: assignment, error: fetchErr } = await supabase
     .from('assignments')
     .select('*')
@@ -381,15 +383,13 @@ export async function breakdownAssignment(assignmentId) {
   if (fetchErr || !assignment) throw new Error('Assignment not found');
 
   const prompt = `You are an academic productivity assistant. Break down the following student assignment into 3-6 actionable subtasks.
-Assignment: "${assignment.title}"
-Subject: ${assignment.subject || 'General'}
-Description: ${assignment.description || 'None'}
-Difficulty: ${assignment.difficulty || 'Medium'}
+Assignment title: ${JSON.stringify(assignment.title)}
+Subject: ${JSON.stringify(assignment.subject || 'General')}
+Description: ${JSON.stringify(assignment.description || 'None')}
+Difficulty: ${JSON.stringify(assignment.difficulty || 'Medium')}
 
 Return ONLY a raw valid JSON object without markdown code blocks, backticks, or extra text:
 {
-  "assignment_id": "${assignmentId}",
-  "title": "${assignment.title}",
   "subtasks": [
     "Subtask 1 action item",
     "Subtask 2 action item",
@@ -398,9 +398,21 @@ Return ONLY a raw valid JSON object without markdown code blocks, backticks, or 
 }`;
 
   const reply = await callGemini(prompt);
-  const cleaned = reply.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
-  const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
-  if (!jsonMatch) throw new Error('AI could not generate subtasks.');
+  const { parsed } = parseGeminiJson(reply, 'AI could not generate subtasks.');
 
-  return JSON.parse(jsonMatch[0]);
+  const rawList = Array.isArray(parsed.subtasks) ? parsed.subtasks : [];
+  const subtasks = rawList
+    .map((item) => (typeof item === 'string' ? item : item?.title || item?.step || ''))
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (!subtasks.length) {
+    throw new Error('AI did not return any subtasks. Please try again.');
+  }
+
+  return {
+    assignment_id: assignmentId,
+    title: assignment.title,
+    subtasks,
+  };
 }
